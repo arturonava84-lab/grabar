@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://script.google.com https://script.googleusercontent.com; media-src blob:; base-uri 'none'; form-action 'none'">
+<title>Grabar nota</title>
+<style>
+/* Proporción áurea: círculo 144, espacios 8·13·21·34, letra 13·16·21·34 */
+:root{--b:#F2F6FA;--p:#fff;--t:#0E2438;--s:#536B80;--l:#D3DEE8;--m:#6B3FD4;--r:#D3202F;--v:#1B7F3B}
+@media(prefers-color-scheme:dark){:root{--b:#0B1824;--p:#12253A;--t:#E8F1F8;--s:#9BB3C7;--l:#26405A;--m:#7A52DE;--v:#2A9A4E;color-scheme:dark}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;min-height:100vh;min-height:100dvh;background:var(--b);color:var(--t);font:16px/1.5 "Segoe UI",system-ui,sans-serif;display:grid;place-items:center;padding:21px;text-align:center}
+main{width:100%;max-width:377px}
+h1{font-size:21px;line-height:1.2;margin:0 0 5px}
+p{margin:0}#para{color:var(--s);font-size:13px}
+#tiempo{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;margin:21px 0 13px}
+#go{width:144px;height:144px;border-radius:50%;border:8px solid var(--p);outline:3px solid var(--m);background:var(--m);color:#fff;font-family:inherit;font-weight:800;font-size:21px;line-height:1.1;cursor:pointer;transition:transform .2s cubic-bezier(.34,1.56,.64,1)}
+#go:active{transform:scale(.94)}#go.rec{background:var(--r);outline-color:var(--r)}#go:disabled{opacity:.5;cursor:default}
+#go:focus-visible,button:focus-visible{box-shadow:0 0 0 5px #45C0FF}
+#medidor{height:13px;border-radius:8px;background:var(--l);overflow:hidden;margin:34px 0 13px}
+#nivel{height:100%;width:100%;transform:scaleX(0);transform-origin:left;background:var(--v)}
+#msg{min-height:48px}#msg.mal{color:var(--r);font-weight:600}#msg.bien{color:var(--v);font-weight:800;font-size:21px}
+@media(prefers-color-scheme:dark){#msg.mal{color:#FF8B93}#msg.bien{color:#5FD488}}
+.fila{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:13px}
+.fila button{font:inherit;font-weight:600;border:1px solid var(--l);background:var(--p);color:var(--t);border-radius:8px;padding:8px 13px;cursor:pointer}
+@media(prefers-reduced-motion:reduce){#go{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Dicta lo que hiciste</h1>
+  <p id="para"></p>
+  <div id="tiempo" role="timer">0:00</div>
+  <button id="go" type="button">Grabar</button>
+  <div id="medidor" aria-hidden="true"><div id="nivel"></div></div>
+  <p id="msg" role="status">Toca Grabar y acepta el micrófono. Máximo 5 minutos.</p>
+  <div class="fila"><button id="re" type="button" hidden>Reintentar envío</button><button id="dl" type="button" hidden>Guardar audio</button></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (i) { return document.getElementById(i); };
+  var q = new URLSearchParams(location.hash.slice(1));
+  var token = q.get('t') || '', exec = q.get('u') || '', fecha = q.get('f') || '', hora = q.get('h') || '';
+  var MAX = 300, rec = null, flujo = null, ctx = null, reloj = 0, cuadro = 0, ini = 0, blob = null, ocupado = false, enviado = false;
+
+  function di(t, c) { $('msg').textContent = t; $('msg').className = c || ''; }
+  function tiempo(s) { $('tiempo').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+  function boton(t, rojo, no) { $('go').textContent = t; $('go').classList.toggle('rec', !!rojo); $('go').disabled = !!no; }
+
+  /* Solo se acepta una dirección de Google Apps Script: el audio no puede ir a otro lado */
+  if (!/^[\w-]{20,80}$/.test(token) || !/^https:\/\/script\.google\.com\/(a\/[\w.-]+\/)?macros\/(u\/\d+\/)?s\/[\w-]+\/exec$/.test(exec)) {
+    boton('Grabar', false, true);
+    di('Abre esta ventana desde tu calendario, con el botón "Dictar lo que hice".', 'mal');
+    return;
+  }
+  if (/^\d{4}-\d\d-\d\d$/.test(fecha)) {
+    var d = fecha.split('-').map(Number);
+    $('para').textContent = 'Para el ' + new Date(d[0], d[1] - 1, d[2]).toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' }) + (/^\d\d:\d\d$/.test(hora) ? ', ' + hora + ' h' : '');
+  }
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    boton('Grabar', false, true);
+    di('Este navegador no puede grabar. Cierra esta ventana y usa "Subir audio" en tu calendario.', 'mal');
+    return;
+  }
+
+  function suelta() {
+    clearInterval(reloj); cancelAnimationFrame(cuadro);
+    if (flujo) flujo.getTracks().forEach(function (t) { t.stop(); });
+    if (ctx) ctx.close().catch(function () {});
+    flujo = ctx = null; $('nivel').style.transform = 'scaleX(0)';
+  }
+  function mide() {
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.resume) ctx.resume();
+      var an = ctx.createAnalyser(); an.fftSize = 512; ctx.createMediaStreamSource(flujo).connect(an);
+      var b = new Uint8Array(an.fftSize), v = 0;
+      (function p() {
+        an.getByteTimeDomainData(b);
+        for (var i = 0, s = 0; i < b.length; i++) s += Math.pow((b[i] - 128) / 128, 2);
+        v += (Math.min(1, Math.sqrt(s / b.length) * 4) - v) * 0.3;
+        $('nivel').style.transform = 'scaleX(' + v.toFixed(3) + ')';
+        cuadro = requestAnimationFrame(p);
+      })();
+    } catch (e) {}
+  }
+  async function graba() {
+    boton('Espera', false, true); di('Acepta el micrófono en el aviso del navegador.');
+    try { flujo = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+    catch (e) {
+      boton('Grabar');
+      return di(e && e.name === 'NotFoundError' ? 'No encuentro un micrófono. Conecta uno, o cierra y usa "Subir audio" en tu calendario.'
+        : e && e.name === 'NotAllowedError' ? 'No diste permiso al micrófono. Actívalo en el candado de la barra de dirección, o cierra y usa "Subir audio" en tu calendario.'
+        : 'El micrófono está ocupado por otra aplicación. Ciérrala, o usa "Subir audio" en tu calendario.', 'mal');
+    }
+    try {
+      var m = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(function (x) { return MediaRecorder.isTypeSupported(x); }), partes = [];
+      rec = new MediaRecorder(flujo, m ? { mimeType: m, audioBitsPerSecond: 32000 } : {});
+      rec.ondataavailable = function (e) { if (e.data.size) partes.push(e.data); };
+      rec.onstop = function () {
+        var dur = Date.now() - ini, tipo = rec.mimeType || m || 'audio/webm';
+        suelta(); rec = null; blob = new Blob(partes, { type: tipo });
+        if (dur < 1000 || !blob.size) { blob = null; boton('Grabar'); tiempo(0); return di('Quedó muy corto. Graba otra vez.', 'mal'); }
+        envia();
+      };
+      rec.start(1000); ini = Date.now(); mide(); boton('Detener', true); di('Habla normal: di lo que hiciste y lo que te falta.');
+      reloj = setInterval(function () {
+        var s = Math.floor((Date.now() - ini) / 1000); tiempo(Math.min(s, MAX));
+        if (s >= MAX && rec && rec.state === 'recording') rec.stop();
+      }, 250);
+    } catch (e) { suelta(); rec = null; boton('Grabar'); di('No se pudo grabar aquí. Cierra y usa "Subir audio" en tu calendario.', 'mal'); }
+  }
+  function respaldo(reintenta) { $('re').hidden = !reintenta; $('dl').hidden = false; }
+  async function envia() {
+    if (ocupado || !blob) return;
+    ocupado = true; $('re').hidden = $('dl').hidden = true; boton('Enviando', false, true); di('Enviando y leyendo tu audio. No cierres esta ventana.');
+    try {
+      var b64 = await new Promise(function (ok, no) { var f = new FileReader(); f.onload = function () { ok(String(f.result).split(',').pop()); }; f.onerror = no; f.readAsDataURL(blob); });
+      var r = await fetch(exec, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ token: token, fecha: fecha, hora: hora, mimeType: blob.type, audioBase64: b64 }) });
+      var j = await r.json();
+      if (j.ok) { enviado = true; boton('Listo', false, true); di('Listo, revisa en el calendario', 'bien'); setTimeout(function () { window.close(); setTimeout(function () { di('Listo, revisa en el calendario. Ya puedes cerrar esta ventana.', 'bien'); }, 400); }, 3000); }
+      else if (j.error === 'expirado') { boton('Grabar', false, true); di('Código expirado. Vuelve a abrir esta ventana desde tu calendario. Si grabaste algo, guárdalo y usa "Subir audio".', 'mal'); respaldo(false); }
+      else { boton('Grabar', false, true); di((j.mensaje || 'No se pudo leer el audio.') + ' Guárdalo y súbelo con "Subir audio", o vuelve a abrir la ventana.', 'mal'); respaldo(false); }
+    } catch (e) { boton('Grabar', false, true); di('No se pudo enviar. Revisa tu internet y reintenta, o guarda el audio y usa "Subir audio".', 'mal'); respaldo(true); }
+    ocupado = false;
+  }
+  $('go').onclick = function () { if (rec) { if (rec.state === 'recording') rec.stop(); } else graba(); };
+  $('re').onclick = envia;
+  $('dl').onclick = function () {
+    var a = document.createElement('a'), u = URL.createObjectURL(blob);
+    a.href = u; a.download = 'nota_' + (fecha || 'voz') + (/mp4/.test(blob.type) ? '.m4a' : '.webm'); document.body.append(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(u); }, 60000);
+  };
+  addEventListener('beforeunload', function (e) { if ((rec || ocupado) && !enviado) e.preventDefault(); });
+})();
+</script>
+</body>
+</html>
